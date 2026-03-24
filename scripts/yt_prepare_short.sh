@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SIZE_LIMIT_BYTES=2000000
+SIZE_LIMIT_BYTES=5000000
+TARGET_SIZE_BYTES=4200000
 TRIM_LIMIT_SECONDS=20
 OUTPUT_DIR="$(pwd)"
 YTDLP_TEMPLATE='%(title)s [%(id)s].%(ext)s'
@@ -13,13 +14,17 @@ usage() {
 
 选项:
   -o, --output-dir <目录>   输出目录，默认当前目录
+  --max-size-mb <数字>     最大允许体积，默认 5
+  --target-size-mb <数字>  转码目标体积，默认 4.2
+  --trim-seconds <数字>    超过该时长时截取前 N 秒，默认 20
   -h, --help               显示帮助
 
 说明:
   1. 使用 yt-dlp 下载视频
   2. 判断是否为标准 mp4: mp4 容器 + h264 视频 + aac 音频 + yuv420p
-  3. 若视频超过 20 秒，自动截取前 20 秒
-  4. 若不是标准 mp4 或体积超过 2MB，自动压缩到 2MB 以内
+  3. 若视频超过设定秒数，自动截取前 N 秒，默认 20 秒
+  4. 若视频不是标准 mp4，或者体积超过最大限制，自动转码
+  5. 默认最大 5MB；5MB 以内不会因为体积再压缩
 EOF
 }
 
@@ -50,6 +55,14 @@ float_min() {
 
 file_size_bytes() {
   wc -c < "$1" | tr -d '[:space:]'
+}
+
+mb_to_bytes() {
+  awk -v mb="$1" 'BEGIN { printf "%d", mb * 1000 * 1000 }'
+}
+
+bytes_to_mb() {
+  awk -v bytes="$1" 'BEGIN { printf "%.2f", bytes / 1000 / 1000 }'
 }
 
 probe_entry() {
@@ -92,6 +105,19 @@ compute_video_kbps() {
       video = total - audio - overhead
       if (video < 250) video = 250
       printf "%d", video
+    }
+  '
+}
+
+compute_profile_bytes() {
+  local index="$1"
+  awk -v target="$TARGET_SIZE_BYTES" -v limit="$SIZE_LIMIT_BYTES" -v idx="$index" '
+    BEGIN {
+      step = 400000
+      value = target - (idx * step)
+      if (value > limit) value = limit - 100000
+      if (value < 2200000) value = 2200000
+      printf "%d", value
     }
   '
 }
@@ -159,17 +185,19 @@ encode_to_budget() {
   local clip_duration="$3"
   local work_dir="$4"
   local success=1
-  local profiles=(
-    "1900000:48:960"
-    "1750000:40:854"
-    "1600000:32:720"
-  )
+  local target_bytes audio_kbps max_dim video_kbps vf tmp passlog size profile_idx
 
-  local profile target_bytes audio_kbps max_dim video_kbps vf tmp passlog size
-
-  for profile in "${profiles[@]}"; do
+  for profile_idx in 0 1 2 3; do
     local audio_args=()
-    IFS=':' read -r target_bytes audio_kbps max_dim <<<"$profile"
+    target_bytes="$(compute_profile_bytes "$profile_idx")"
+
+    case "$profile_idx" in
+      0) audio_kbps=96; max_dim=1280 ;;
+      1) audio_kbps=80; max_dim=1080 ;;
+      2) audio_kbps=64; max_dim=960 ;;
+      *) audio_kbps=48; max_dim=854 ;;
+    esac
+
     video_kbps="$(compute_video_kbps "$target_bytes" "$clip_duration" "$audio_kbps")"
     vf="fps=30,scale=w='if(gte(iw,ih),min(${max_dim},iw),-2)':h='if(gte(iw,ih),-2,min(${max_dim},ih))':flags=lanczos"
     tmp="${work_dir}/encoded.mp4"
@@ -182,7 +210,7 @@ encode_to_budget() {
     fi
 
     rm -f "$tmp" "${passlog}-0.log" "${passlog}-0.log.mbtree"
-    log "压缩参数: max_dim=${max_dim}, video=${video_kbps}k, audio=${audio_kbps}k, clip=${clip_duration}s"
+    log "转码参数: target=$(bytes_to_mb "$target_bytes")MB, max=$(bytes_to_mb "$SIZE_LIMIT_BYTES")MB, max_dim=${max_dim}, video=${video_kbps}k, audio=${audio_kbps}k, clip=${clip_duration}s"
 
     progress_log "开始转码第 1 遍: ${max_dim}p"
     run_ffmpeg_with_progress "转码第1遍 ${max_dim}p" "$clip_duration" \
@@ -211,7 +239,7 @@ encode_to_budget() {
       break
     fi
 
-    log "结果仍超过 2MB: ${size} bytes，继续降低参数"
+    log "结果仍超过 $(bytes_to_mb "$SIZE_LIMIT_BYTES")MB: ${size} bytes，继续降低参数"
   done
 
   return "$success"
@@ -270,7 +298,7 @@ process_one() {
     fi
 
     log "源文件: $filename"
-    log "探测: duration=${duration}s, size=${size} bytes, standard_mp4=${standard}"
+    log "探测: duration=${duration}s, size=${size} bytes ($(bytes_to_mb "$size")MB), standard_mp4=${standard}, max_limit=$(bytes_to_mb "$SIZE_LIMIT_BYTES")MB"
 
     if [[ "$standard" == "yes" ]] && ! float_gt "$duration" "$TRIM_LIMIT_SECONDS" && (( size <= SIZE_LIMIT_BYTES )); then
       mv -f "$downloaded" "$final_path"
@@ -281,11 +309,11 @@ process_one() {
     encode_to_budget "$downloaded" "$final_path" "$clip_duration" "$temp_dir" || {
       local final_size
       final_size="$(file_size_bytes "$final_path" 2>/dev/null || true)"
-      die "压缩后仍未稳定落到 2MB 内，最后结果: ${final_size:-unknown} bytes, 文件: $final_path"
+      die "压缩后仍未稳定落到 $(bytes_to_mb "$SIZE_LIMIT_BYTES")MB 内，最后结果: ${final_size:-unknown} bytes, 文件: $final_path"
     }
 
     log "处理完成: $final_path"
-    log "最终大小: $(file_size_bytes "$final_path") bytes"
+    log "最终大小: $(file_size_bytes "$final_path") bytes ($(bytes_to_mb "$(file_size_bytes "$final_path")")MB)"
   )
 }
 
@@ -302,6 +330,21 @@ main() {
         shift
         (($# > 0)) || die "--output-dir 需要目录参数"
         OUTPUT_DIR="$1"
+        ;;
+      --max-size-mb)
+        shift
+        (($# > 0)) || die "--max-size-mb 需要数字参数"
+        SIZE_LIMIT_BYTES="$(mb_to_bytes "$1")"
+        ;;
+      --target-size-mb)
+        shift
+        (($# > 0)) || die "--target-size-mb 需要数字参数"
+        TARGET_SIZE_BYTES="$(mb_to_bytes "$1")"
+        ;;
+      --trim-seconds)
+        shift
+        (($# > 0)) || die "--trim-seconds 需要数字参数"
+        TRIM_LIMIT_SECONDS="$1"
         ;;
       -h|--help)
         usage
@@ -329,6 +372,10 @@ main() {
     usage
     exit 1
   }
+
+  if (( TARGET_SIZE_BYTES > SIZE_LIMIT_BYTES )); then
+    TARGET_SIZE_BYTES="$SIZE_LIMIT_BYTES"
+  fi
 
   mkdir -p "$OUTPUT_DIR"
 
