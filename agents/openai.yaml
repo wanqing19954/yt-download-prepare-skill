@@ -1,0 +1,7 @@
+interface:
+  display_name: "YT Download Prepare"
+  short_description: "下载 YouTube 视频并自动裁剪压缩为短视频 MP4"
+  default_prompt: "Use $yt-download-prepare to download this video, trim it to 20 seconds if needed, and make sure the final MP4 is within 2MB."
+
+policy:
+  allow_implicit_invocation: true
